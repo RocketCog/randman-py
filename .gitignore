@@ -12,3 +12,24 @@ venv/
 *.db-shm
 *.log
 *.bak
+
+# Local configuration and credentials
+config.json
+jellyfin.env
+.env*
+
+# Runtime data
+data/
+backup/
+
+# Historical application backups
+app.py.*
+app.py.pre-*
+app_dashboard_handoff.py.*
+*.backup
+*.bak
+
+# Temporary command output
+:USERPROFILE*
+link_limit*
+pid,etimes,lstart,cmd
