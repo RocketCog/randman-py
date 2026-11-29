@@ -37,7 +37,7 @@ def _context():
 
     if not disc:
         for value in discs.values():
-            if value.get("folder", "").endswith(DISC_ID):
+            if str(value.get("folder", "")).endswith(DISC_ID):
                 disc = value
                 break
 
@@ -50,39 +50,93 @@ def _context():
     if disc.get("tv_import"):
         raise ValueError("This season has already been imported")
 
-    folder = Path(disc["folder"]).resolve(strict=True)
     report_path = Path(disc["report"]).resolve(strict=True)
     report = json.loads(report_path.read_text())
+    report_files = {x.get("filename"): x for x in report.get("files", [])}
 
-    candidates = {}
-    for item in disc.get("tv_candidate_files", []):
+    items = disc.get("tv_candidate_files", [])
+    if len(items) != 12:
+        raise ValueError(f"Expected 12 candidate files; found {len(items)}")
+
+    names = []
+    for item in items:
         name = item.get("filename")
         source = Path(item.get("source", ""))
-        if not name or source.name != name:
+        if not name or Path(name).name != name or source.name != name:
             raise ValueError("Invalid candidate filename/source record")
-        if source.resolve(strict=True).parent != folder:
-            raise ValueError(f"Candidate is outside its source disc folder: {name}")
-        if source.is_symlink() or not source.is_file():
-            raise ValueError(f"Candidate is not a regular source file: {name}")
-        candidates[name] = {
-            "source": str(source),
-            "filename": name,
-            "duration_seconds": item.get("duration_seconds"),
-        }
+        names.append(name)
 
-    report_files = {x.get("filename"): x for x in report.get("files", [])}
-    if len(candidates) != 12:
-        raise ValueError(f"Expected 12 candidate files; found {len(candidates)}")
+    if len(set(names)) != 12:
+        raise ValueError("Candidate records contain duplicate filenames")
 
-    for name, item in candidates.items():
-        metadata = report_files.get(name)
-        if not metadata:
-            raise ValueError(f"Analyzer metadata missing for {name}")
-        st = Path(item["source"]).stat()
-        if st.st_size != metadata.get("size_bytes"):
-            raise ValueError(f"Source size changed since analysis: {name}")
-        item["metadata"] = metadata
+    # Candidate media may be stored on either the primary Ripper volume or
+    # the DVD_TEMP overflow volume. Keep the recorded folder as the first
+    # choice, then check both supported finished-folder roots.
+    recorded_folder = Path(disc["folder"])
+    folder_candidates = [
+        recorded_folder,
+        Path("/srv/movies/Ripper/DVD/finished") / DISC_ID,
+        Path("/srv/dvd-temp/DVD/finished") / DISC_ID,
+    ]
 
+    valid_locations = []
+    seen_locations = set()
+    for candidate_folder in folder_candidates:
+        try:
+            if candidate_folder.is_symlink() or not candidate_folder.is_dir():
+                continue
+            folder = candidate_folder.resolve(strict=True)
+            if folder in seen_locations:
+                continue
+            seen_locations.add(folder)
+
+            resolved_candidates = {}
+            valid = True
+            for item in items:
+                name = item["filename"]
+                source = folder / name
+                metadata = report_files.get(name)
+
+                if not metadata or source.is_symlink() or not source.is_file():
+                    valid = False
+                    break
+
+                resolved_source = source.resolve(strict=True)
+                if resolved_source.parent != folder:
+                    valid = False
+                    break
+                if resolved_source.stat().st_size != metadata.get("size_bytes"):
+                    valid = False
+                    break
+
+                resolved_candidates[name] = {
+                    "source": str(resolved_source),
+                    "filename": name,
+                    "duration_seconds": item.get("duration_seconds"),
+                    "metadata": metadata,
+                }
+
+            if valid and len(resolved_candidates) == 12:
+                valid_locations.append((folder, resolved_candidates))
+        except (OSError, RuntimeError):
+            # A missing/unmounted volume or incomplete candidate directory
+            # is not a usable location; continue to the other supported path.
+            continue
+
+    if not valid_locations:
+        raise FileNotFoundError(
+            "The 12 TV candidate files were not found together with matching "
+            "analyzer sizes in either /srv/movies/Ripper/DVD/finished or "
+            "/srv/dvd-temp/DVD/finished"
+        )
+    if len(valid_locations) > 1:
+        locations = ", ".join(str(folder) for folder, _ in valid_locations)
+        raise ValueError(
+            "TV candidate files validate in more than one location; refusing "
+            f"to choose ambiguously: {locations}"
+        )
+
+    folder, candidates = valid_locations[0]
     return state_path, state, disc, folder, candidates
 
 
