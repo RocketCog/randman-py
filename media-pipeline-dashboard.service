@@ -1,0 +1,28 @@
+[Unit]
+Description=Media Pipeline Dashboard
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=familyman09
+Group=familyman09
+SupplementaryGroups=docker
+WorkingDirectory=/home/familyman09/media-pipeline-dashboard
+ExecStart=/usr/bin/python3 /home/familyman09/media-pipeline-dashboard/app.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/home/familyman09/media-pipeline-dashboard/data /home/familyman09/media-pipeline-dashboard/logs
+
+[Install]
+WantedBy=multi-user.target
