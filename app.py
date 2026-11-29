@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import csv
 import json
 import time
 import sqlite3
@@ -111,9 +112,17 @@ def init_db():
             value TEXT NOT NULL
         );
         """)
+        event_columns = {
+            row["name"] for row in con.execute("PRAGMA table_info(events)")
+        }
+        if "acknowledged_at" not in event_columns:
+            con.execute("ALTER TABLE events ADD COLUMN acknowledged_at TEXT")
+        if "details" not in event_columns:
+            con.execute("ALTER TABLE events ADD COLUMN details TEXT")
+
         con.execute(
             "INSERT OR REPLACE INTO metadata VALUES (?,?)",
-            ("schema_version", "1")
+            ("schema_version", "2")
         )
 
 
@@ -616,6 +625,226 @@ def collect_ripper():
         return {"log_found": True, "error": str(e)}
 
 
+def _makemkv_integer(value):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _makemkv_host_folder(output_uri):
+    """Translate the ripper container's /out path to the configured host root."""
+    try:
+        parsed = urllib.parse.urlparse(output_uri)
+        container_path = urllib.parse.unquote(parsed.path)
+        if container_path.startswith("/out/"):
+            relative = container_path[len("/out/"):]
+            return str(Path(CONFIG.get("source_root", CONFIG["media_root"])) / relative)
+        return container_path or None
+    except Exception:
+        return None
+
+
+def scan_makemkv_failures():
+    """
+    Read the newest MakeMKV log and persist terminal partial-rip failures.
+
+    The scanner is read-only. It tolerates NUL bytes, quoted CSV fields,
+    incomplete final writes, and repeated scans. Alert acknowledgment is
+    stored separately and is never cleared by a subsequent scan.
+    """
+    directory = Path(CONFIG.get("ripper_log_dir", ""))
+    if not directory.is_dir():
+        return {"ok": False, "reason": "Ripper log directory unavailable"}
+
+    candidates = []
+    try:
+        for candidate in directory.rglob("*"):
+            if candidate.is_file() and candidate.suffix.lower() in (
+                ".log", ".txt", ".out"
+            ):
+                try:
+                    candidates.append((candidate.stat().st_mtime, candidate))
+                except OSError:
+                    continue
+    except OSError as exc:
+        return {"ok": False, "reason": str(exc)}
+
+    if not candidates:
+        return {"ok": True, "scanned": False, "reason": "No ripper log found"}
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    path = candidates[0][1]
+    max_bytes = max(
+        1024, int(CONFIG.get("makemkv_alert_scan_bytes", 25 * 1024 * 1024))
+    )
+
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as source:
+            if size > max_bytes:
+                source.seek(-max_bytes, os.SEEK_END)
+            raw = source.read(max_bytes)
+        truncated = size > max_bytes
+
+        # If the read began mid-record, discard the partial first line.
+        if truncated and b"\n" in raw:
+            raw = raw.split(b"\n", 1)[1]
+
+        text = raw.decode("utf-8", "replace").replace("\x00", "")
+        lines = text.splitlines()
+        # A final line without a newline may still be being written.
+        if raw and not raw.endswith((b"\n", b"\r")) and lines:
+            lines = lines[:-1]
+
+        current_job = None
+        alerts_recorded = 0
+
+        for line in lines:
+            if not line.startswith("MSG:"):
+                continue
+            try:
+                fields = next(csv.reader([line]))
+            except (csv.Error, StopIteration):
+                continue
+            if not fields:
+                continue
+
+            code = fields[0].split(":", 1)[-1].strip()
+            if code == "5014":
+                # MakeMKV "Saving N titles" record. The output URI identifies
+                # the rip job and is stable across its terminal status lines.
+                output_uri = fields[6].strip() if len(fields) > 6 else ""
+                expected = _makemkv_integer(fields[5]) if len(fields) > 5 else None
+                current_job = {
+                    "output_uri": output_uri,
+                    "expected_titles": expected,
+                    "started_record": line[-2000:]
+                }
+                continue
+
+            if code in ("5004", "5037"):
+                saved = _makemkv_integer(fields[-2]) if len(fields) >= 2 else None
+                failed = _makemkv_integer(fields[-1]) if fields else None
+
+                if current_job and failed is not None and failed > 0:
+                    output_uri = current_job.get("output_uri") or "unknown-output"
+                    host_folder = _makemkv_host_folder(output_uri)
+                    folder_name = Path(host_folder).name if host_folder else output_uri
+                    expected = current_job.get("expected_titles")
+                    details = {
+                        "output_uri": output_uri,
+                        "host_folder": host_folder,
+                        "expected_titles": expected,
+                        "saved_titles": saved,
+                        "failed_titles": failed,
+                        "log_file": str(path),
+                        "log_record": line[-2000:],
+                        "started_record": current_job.get("started_record")
+                    }
+                    message = (
+                        "DISC RIP FAILED — REVIEW REQUIRED: "
+                        f"{folder_name}; {saved if saved is not None else 'unknown'} "
+                        f"title(s) saved, {failed} failed"
+                    )
+                    event_key = "makemkv:" + fingerprint([
+                        output_uri, expected, saved, failed
+                    ])
+                    stamp = now()
+                    with db() as con:
+                        con.execute("""
+                            INSERT INTO events
+                            (event_key,first_seen,last_seen,category,severity,
+                             message,active,details)
+                            VALUES (?,?,?,?,?,?,1,?)
+                            ON CONFLICT(event_key) DO UPDATE SET
+                                last_seen=excluded.last_seen,
+                                message=excluded.message,
+                                details=excluded.details
+                        """, (
+                            event_key, stamp, stamp, "rip_failure", "CRITICAL",
+                            message, json.dumps(details, sort_keys=True)
+                        ))
+                    alerts_recorded += 1
+
+                if code == "5037":
+                    current_job = None
+                continue
+
+            if code in ("5005", "5036"):
+                current_job = None
+
+        return {
+            "ok": True,
+            "scanned": True,
+            "log_file": str(path),
+            "log_bytes": size,
+            "scan_truncated": truncated,
+            "alerts_observed": alerts_recorded
+        }
+    except Exception as exc:
+        logging.exception("MakeMKV failure scan failed")
+        return {"ok": False, "reason": str(exc)}
+
+
+def get_rip_alerts():
+    with db() as con:
+        rows = con.execute("""
+            SELECT event_key,first_seen,last_seen,severity,message,
+                   active,details,acknowledged_at
+            FROM events
+            WHERE category='rip_failure'
+            ORDER BY first_seen DESC
+            LIMIT 100
+        """).fetchall()
+
+    pending = []
+    acknowledged = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["details"] = json.loads(item["details"]) if item["details"] else {}
+        except (TypeError, ValueError):
+            item["details"] = {}
+        if item["acknowledged_at"]:
+            acknowledged.append(item)
+        elif item["active"]:
+            pending.append(item)
+    return {"pending": pending, "acknowledged": acknowledged}
+
+
+def acknowledge_rip_alert(event_key):
+    if not event_key.startswith("makemkv:") or len(event_key) > 100:
+        raise ValueError("Invalid MakeMKV alert key")
+    with db() as con:
+        cursor = con.execute("""
+            UPDATE events
+            SET acknowledged_at=?
+            WHERE event_key=? AND category='rip_failure'
+              AND acknowledged_at IS NULL
+        """, (now(), event_key))
+        if cursor.rowcount == 0:
+            exists = con.execute(
+                "SELECT acknowledged_at FROM events WHERE event_key=? AND category='rip_failure'",
+                (event_key,)
+            ).fetchone()
+            if not exists:
+                raise ValueError("MakeMKV alert not found")
+    return {"ok": True, "event_key": event_key}
+
+
+def makemkv_alert_worker():
+    interval = max(10, int(CONFIG.get("makemkv_alert_scan_seconds", 30)))
+    while True:
+        try:
+            result = scan_makemkv_failures()
+            if not result.get("ok"):
+                logging.warning("MakeMKV alert scan: %s", result.get("reason"))
+        except Exception:
+            logging.exception("Unexpected MakeMKV alert scanner failure")
+        time.sleep(interval)
+
+
 def http_get(url, headers=None, timeout=5):
     req = urllib.request.Request(url, headers=headers or {})
     try:
@@ -826,9 +1055,15 @@ def collect():
         con.execute(
             "DELETE FROM snapshots WHERE sampled_at < ?", (cutoff,)
         )
-        con.execute(
-            "DELETE FROM events WHERE last_seen < ?", (cutoff,)
-        )
+        con.execute("""
+            DELETE FROM events
+            WHERE last_seen < ?
+              AND NOT (
+                  category='rip_failure'
+                  AND active=1
+                  AND acknowledged_at IS NULL
+              )
+        """, (cutoff,))
 
     return data
 
@@ -840,7 +1075,8 @@ def get_history():
             ORDER BY id DESC LIMIT 150
         """).fetchall()
         events = con.execute("""
-            SELECT first_seen,last_seen,category,severity,message,active
+            SELECT first_seen,last_seen,category,severity,message,active,
+                   acknowledged_at
             FROM events ORDER BY id DESC LIMIT 100
         """).fetchall()
         counts = con.execute("""
@@ -983,6 +1219,10 @@ border-radius:9px;padding:15px;margin-bottom:12px;min-width:0}
 .value{font-size:20px;font-weight:650}
 .good{color:var(--green)}.warn{color:var(--yellow)}
 .bad{color:var(--red)}.blue{color:var(--blue)}
+.rip-alert{border:1px solid var(--red);background:#3a2026;border-radius:8px;padding:13px;margin:10px 0}
+.rip-alert h4{color:var(--red);margin:0 0 8px;font-size:15px}
+.rip-alert p{margin:5px 0}
+.rip-alert button{margin-top:8px}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#111c29;
 padding:12px;border-radius:6px;color:#d7e2ee;max-height:420px;overflow:auto}
 table{width:100%;border-collapse:collapse;font-size:13px}
@@ -1109,6 +1349,9 @@ files and make the role selection yourself.</p>
 
 
 <section id="action">
+<div class="card"><h3>MakeMKV disc-rip failures</h3>
+<div id="ripAlerts"><p class="muted">Checking MakeMKV rip history…</p></div>
+</div>
 <div class="card"><h3>Post-rip controller</h3><div id="actionStatus">Loading controller status…</div>
 <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
 <button onclick="controllerAction('start')">Start</button>
@@ -1297,8 +1540,8 @@ document.getElementById("tmmData").innerHTML=
 async function loadHistory(){
 let h=await api("/api/history");
 document.getElementById("historyData").innerHTML=
-"<h4>Recent events</h4><table><tr><th>Last seen</th><th>Category</th><th>Severity</th><th>Message</th></tr>"+
-h.events.map(x=>`<tr><td>${esc(x.last_seen)}</td><td>${esc(x.category)}</td><td>${esc(x.severity)}</td><td>${esc(x.message)}</td></tr>`).join("")+
+"<h4>Recent events</h4><table><tr><th>Last seen</th><th>Category</th><th>Severity</th><th>Message</th><th>Acknowledged</th></tr>"+
+h.events.map(x=>`<tr><td>${esc(x.last_seen)}</td><td>${esc(x.category)}</td><td>${esc(x.severity)}</td><td>${esc(x.message)}</td><td>${esc(x.acknowledged_at||"No")}</td></tr>`).join("")+
 "</table><h4>Snapshot counts</h4><pre>"+esc(JSON.stringify(h.counts,null,2))+"</pre>";
 }
 async function loadStages(){
@@ -1322,6 +1565,57 @@ let evidence=document.getElementById("evidence-"+stage).value;
 await api("/api/acceptance",{method:"POST",headers:{"Content-Type":"application/json"},
 body:JSON.stringify({test_id:test,stage,status,evidence})});
 await loadStages();
+}
+
+async function loadRipAlerts(){
+ try{
+  const data=await api("/api/rip-alerts");
+  const target=document.getElementById("ripAlerts");
+  const pending=data.pending||[];
+  const acknowledged=data.acknowledged||[];
+  let html="";
+  if(!pending.length){
+   html='<p class="good">No unacknowledged MakeMKV disc-rip failures.</p>';
+  }else{
+   html+=pending.map(item=>{
+    const d=item.details||{};
+    return `<div class="rip-alert">
+      <h4>${esc(item.message)}</h4>
+      <p><strong>First detected:</strong> ${esc(item.first_seen)}</p>
+      <p><strong>Last observed:</strong> ${esc(item.last_seen)}</p>
+      <p><strong>Expected titles:</strong> ${esc(d.expected_titles??"Unknown")} ·
+         <strong>Saved:</strong> ${esc(d.saved_titles??"Unknown")} ·
+         <strong>Failed:</strong> ${esc(d.failed_titles??"Unknown")}</p>
+      <p><strong>Output folder:</strong> <code>${esc(d.host_folder||d.output_uri||"Unknown")}</code></p>
+      <p class="muted">Log: ${esc(d.log_file||"Unknown")}</p>
+      <button onclick="ackRipAlert('${esc(item.event_key)}')">Acknowledge — keep in history</button>
+    </div>`;
+   }).join("");
+  }
+  if(acknowledged.length){
+   html+='<details><summary>Previously acknowledged failures ('+acknowledged.length+')</summary>'+
+    acknowledged.map(item=>`<p class="muted">${esc(item.acknowledged_at)} — ${esc(item.message)}</p>`).join("")+
+    '</details>';
+  }
+  target.innerHTML=html;
+ }catch(e){
+  document.getElementById("ripAlerts").innerHTML=
+   '<p class="bad">Could not load MakeMKV alerts: '+esc(e.message)+'</p>';
+ }
+}
+async function ackRipAlert(eventKey){
+ if(!confirm("Acknowledge this disc-rip failure? The diagnostic record will remain in history."))return;
+ try{
+  await api("/api/rip-alerts/acknowledge",{
+   method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({event_key:eventKey})
+  });
+  await loadRipAlerts();
+  await loadHistory();
+ }catch(e){
+  alert("Could not acknowledge alert: "+e.message);
+ }
 }
 
 async function loadActionStatus(){
@@ -1492,7 +1786,9 @@ tab=function(id){
 
 refresh();
 loadActionStatus();
+loadRipAlerts();
 setInterval(loadActionStatus,10000);
+setInterval(loadRipAlerts,10000);
 setInterval(refresh,30000);
 </script>
 </body></html>"""
@@ -1543,6 +1839,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": str(exc)}, 500)
         elif path == "/api/action-center/status":
             self.send_json(action_center_status())
+        elif path == "/api/rip-alerts":
+            self.send_json(get_rip_alerts())
         elif path == "/api/tv-review":
             try:
                 self.send_json(tv_review.review_data(CONFIG))
@@ -1622,6 +1920,15 @@ class Handler(BaseHTTPRequestHandler):
                       f"TV season import committed: {result['links_created']} symlinks")
                 self.send_json(result)
 
+            elif path == "/api/rip-alerts/acknowledge":
+                origin = self.headers.get("Origin", "")
+                host = self.headers.get("Host", "")
+                if not origin or urllib.parse.urlparse(origin).netloc != host:
+                    self.send_json({"error": "Same-origin action request required"}, 403)
+                    return
+                payload = self.read_json()
+                event_key = str(payload.get("event_key", ""))
+                self.send_json(acknowledge_rip_alert(event_key))
             elif path == "/api/action-center/control":
                 origin = self.headers.get("Origin", "")
                 host = self.headers.get("Host", "")
@@ -1657,6 +1964,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
+    scanner = threading.Thread(
+        target=makemkv_alert_worker,
+        name="makemkv-alert-scanner",
+        daemon=True
+    )
+    scanner.start()
     server = ThreadingHTTPServer(
         (CONFIG["bind"], int(CONFIG["port"])), Handler
     )
